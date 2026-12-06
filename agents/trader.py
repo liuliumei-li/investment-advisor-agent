@@ -1,6 +1,6 @@
 """投顾智能体：让大模型自己决定调用哪个数据工具。"""
 import os
-
+from agents.schemas import Advice
 from dotenv import load_dotenv
 from langchain.agents import create_agent
 from langchain_openai import ChatOpenAI
@@ -27,6 +27,7 @@ SYSTEM_PROMPT = """你是 A 股投顾助手，服务于普通个人投资者。
 4. 涉及买卖建议时必须给出风险提示，并说明这只是信息整理，不构成投资建议。
 5. 如果 resolve_thscode 返回多个候选，先问用户指的是哪一个，不要自己选。
 6. 用简洁的中文回答，不要长篇大论。
+7. 最终必须输出结构化的投顾建议；如果数据不足以支撑判断，把 confidence 设为"低"并说明缺什么数据。
 """
 
 agent = create_agent(
@@ -34,4 +35,5 @@ agent = create_agent(
     tools=[resolve_thscode, get_price_snapshot, get_price_history],
     system_prompt=SYSTEM_PROMPT,
     checkpointer=InMemorySaver(),
+    response_format=Advice,
 )

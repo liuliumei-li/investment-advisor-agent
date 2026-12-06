@@ -39,18 +39,31 @@ class ChatIn(BaseModel):
 
 
 @app.post("/api/chat")
-def chat(body: ChatIn):
+def chat(body: ChatIn) -> dict:
     result = agent.invoke(
         {"messages": [{"role": "user", "content": body.message}]},
         config={"configurable": {"thread_id": body.thread_id}},
     )
     msgs = result["messages"]
-    # 把模型调用过的工具列出来，方便你观察它到底干了什么
+    advice = result.get("structured_response")
+
+    # 排除框架用来"交卷"的隐形工具 Advice，只统计真实数据工具
     tools_called = [
         {"name": tc["name"], "args": tc["args"]}
         for m in msgs
         for tc in (getattr(m, "tool_calls", None) or [])
+        if tc["name"] != "Advice"
     ]
-    return {"reply": msgs[-1].content, "tools_called": tools_called}
+
+    if advice is None:
+        return {
+            "advice": None,
+            "tools_called": tools_called,
+            "detail": "模型未产出结构化结果",
+        }
+
+    return {"advice": advice.model_dump(), "tools_called": tools_called}
+
+
 
 
