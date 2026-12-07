@@ -6,7 +6,7 @@ from tools.fuyao import get_price_snapshot, resolve_thscode
 
 from pydantic import BaseModel
 
-from agents.trader import agent
+from agents.trader import UserContext,agent
 from memory.profile import QUESTIONS, build_profile
 from memory.store import load_profile, save_profile
 
@@ -36,19 +36,38 @@ def quote(name: str = "贵州茅台"):
 
 class ChatIn(BaseModel):
     message: str
+    user_id: str = "demo"
     thread_id: str = "demo"
+
+
+def _profile_text(profile) -> str:
+    """把画像压成一段给模型看的描述。"""
+    return (
+        f"风险等级：{profile.risk_level}（风险分 {profile.score_ratio:.0%}）；"
+        f"投资期限：{profile.horizon}；"
+        f"可接受最大回撤：{profile.max_drawdown_pct}；"
+        f"投资经验：{profile.experience}；"
+        f"投资资金占可支配资产：{profile.capital_ratio}"
+    )
 
 
 @app.post("/api/chat")
 def chat(body: ChatIn) -> dict:
+    profile = load_profile(body.user_id)
+    if profile is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"用户 {body.user_id} 还没有画像，请先 POST /api/profile 完成风险测评",
+        )
+
     result = agent.invoke(
         {"messages": [{"role": "user", "content": body.message}]},
         config={"configurable": {"thread_id": body.thread_id}},
+        context=UserContext(user_id=body.user_id, profile_text=_profile_text(profile)),
     )
     msgs = result["messages"]
     advice = result.get("structured_response")
 
-    # 排除框架用来"交卷"的隐形工具 Advice，只统计真实数据工具
     tools_called = [
         {"name": tc["name"], "args": tc["args"]}
         for m in msgs
@@ -58,13 +77,21 @@ def chat(body: ChatIn) -> dict:
 
     if advice is None:
         return {
+            "profile": {"user_id": profile.user_id, "risk_level": profile.risk_level},
             "advice": None,
             "tools_called": tools_called,
             "detail": "模型未产出结构化结果",
         }
 
-    return {"advice": advice.model_dump(), "tools_called": tools_called}
-
+    return {
+        "profile": {
+            "user_id": profile.user_id,
+            "risk_level": profile.risk_level,
+            "score_ratio": profile.score_ratio,
+        },
+        "advice": advice.model_dump(),
+        "tools_called": tools_called,
+    }
 
 class ProfileIn(BaseModel):
     user_id: str
