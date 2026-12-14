@@ -1,26 +1,38 @@
+"""FastAPI 服务入口：行情、投顾对话、用户画像三类接口。
+
+接口一览：
+- GET  /health                  健康检查
+- GET  /api/quote?name=         绕过大模型，直接查行情（调试用）
+- POST /api/chat                多智能体投顾对话（消歧 -> 三子Agent并行 -> 汇总 -> 校验）
+- GET  /api/profile/questions   获取风险测评问卷
+- POST /api/profile             提交问卷，生成并保存画像
+- GET  /api/profile/{user_id}   查询某个用户的画像
+"""
 import json
 
 from fastapi import FastAPI, HTTPException
-
-from tools.fuyao import get_price_snapshot, resolve_thscode
-
 from pydantic import BaseModel
 
-from agents.trader import UserContext,agent
+from agents.orchestrator import run_research
 from memory.profile import QUESTIONS, build_profile
 from memory.store import load_profile, save_profile
+from tools.fuyao import get_price_snapshot, resolve_thscode
 
-app = FastAPI(title="A18 个性化证券投顾智能体", version="0.1.0")
+app = FastAPI(title="A18 个性化证券投顾智能体", version="0.2.0")
 
 
 @app.get("/health")
 def health():
+    """健康检查：只说明服务在跑，不检查外部依赖。"""
     return {"status": "ok"}
 
 
 @app.get("/api/quote")
 def quote(name: str = "贵州茅台"):
-    """按名称查行情：先消歧成 thscode，再取快照。"""
+    """按名称查行情：先消歧成 thscode，再取快照。
+
+    这个接口不经过大模型，用来单独验证数据层是否正常。
+    """
     codes = json.loads(resolve_thscode.invoke({"keyword": name}))
     if not codes:
         return {"error": f"没找到标的：{name}"}
@@ -35,67 +47,41 @@ def quote(name: str = "贵州茅台"):
 
 
 class ChatIn(BaseModel):
-    message: str
-    user_id: str = "demo"
-    thread_id: str = "demo"
+    """对话请求体。"""
 
-
-def _profile_text(profile) -> str:
-    """把画像压成一段给模型看的描述。"""
-    return (
-        f"风险等级：{profile.risk_level}（风险分 {profile.score_ratio:.0%}）；"
-        f"投资期限：{profile.horizon}；"
-        f"可接受最大回撤：{profile.max_drawdown_pct}；"
-        f"投资经验：{profile.experience}；"
-        f"投资资金占可支配资产：{profile.capital_ratio}"
-    )
+    message: str               # 用户的问题
+    target: str = "贵州茅台"    # 标的名称或代码，编排层靠它消歧
+    user_id: str = "demo"      # 用哪个用户的画像
+    thread_id: str = "demo"    # 先保留字段，当前编排图不带会话记忆
 
 
 @app.post("/api/chat")
 def chat(body: ChatIn) -> dict:
-    profile = load_profile(body.user_id)
-    if profile is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"用户 {body.user_id} 还没有画像，请先 POST /api/profile 完成风险测评",
+    """多智能体投顾：一次提问跑完整条编排链。
+
+    返回：
+        thscode / name  消歧结果
+        advice          最终投顾建议（Advice 结构）
+        views           三个子 Agent 各自的结论
+    """
+    try:
+        return run_research(
+            user_id=body.user_id,
+            question=body.message,
+            target=body.target,
         )
+    except ValueError as exc:
+        msg = str(exc)
+        # 用户不存在：404；其他参数/标的错误：400
+        status = 404 if "还没有画像" in msg else 400
+        raise HTTPException(status_code=status, detail=msg) from exc
 
-    result = agent.invoke(
-        {"messages": [{"role": "user", "content": body.message}]},
-        config={"configurable": {"thread_id": body.thread_id}},
-        context=UserContext(user_id=body.user_id, profile_text=_profile_text(profile)),
-    )
-    msgs = result["messages"]
-    advice = result.get("structured_response")
-
-    tools_called = [
-        {"name": tc["name"], "args": tc["args"]}
-        for m in msgs
-        for tc in (getattr(m, "tool_calls", None) or [])
-        if tc["name"] != "Advice"
-    ]
-
-    if advice is None:
-        return {
-            "profile": {"user_id": profile.user_id, "risk_level": profile.risk_level},
-            "advice": None,
-            "tools_called": tools_called,
-            "detail": "模型未产出结构化结果",
-        }
-
-    return {
-        "profile": {
-            "user_id": profile.user_id,
-            "risk_level": profile.risk_level,
-            "score_ratio": profile.score_ratio,
-        },
-        "advice": advice.model_dump(),
-        "tools_called": tools_called,
-    }
 
 class ProfileIn(BaseModel):
+    """提交风险测评问卷的请求体。"""
+
     user_id: str
-    answers: dict[str, int]          # 题 id → 1~4 分
+    answers: dict[str, int]          # 题 id -> 1~4 分
 
 
 @app.get("/api/profile/questions")
@@ -105,7 +91,10 @@ def profile_questions():
         {
             "id": q["id"],
             "question": q["question"],
-            "options": [{"label": o["label"], "score": o["score"]} for o in q["options"]],
+            "options": [
+                {"label": o["label"], "score": o["score"]}
+                for o in q["options"]
+            ],
         }
         for q in QUESTIONS
     ]
@@ -113,7 +102,7 @@ def profile_questions():
 
 @app.post("/api/profile")
 def create_profile(body: ProfileIn):
-    """提交问卷 → 算风险等级 → 存库 → 返回画像。"""
+    """提交问卷 -> 算风险等级 -> 存库 -> 返回画像。"""
     try:
         profile = build_profile(body.user_id, body.answers)
     except ValueError as exc:
@@ -125,8 +114,8 @@ def create_profile(body: ProfileIn):
 
 @app.get("/api/profile/{user_id}")
 def get_profile(user_id: str):
+    """查询某个列表的用户画像；没有则 404。"""
     profile = load_profile(user_id)
     if profile is None:
         raise HTTPException(status_code=404, detail="该用户还没有画像")
     return profile
-
